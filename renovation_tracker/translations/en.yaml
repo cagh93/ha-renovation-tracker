@@ -1,0 +1,7 @@
+configuration:
+  anthropic_api_key:
+    name: Anthropic API key
+    description: Optional. Turns on "Read a screenshot or file". Create a key at console.anthropic.com; each file read costs a few cents.
+  model:
+    name: Claude model
+    description: The model that reads files. Leave as it is unless reading fails with a model error.
