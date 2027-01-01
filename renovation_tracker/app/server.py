@@ -46,6 +46,10 @@ MAX_BODY = 40 * 1024 * 1024
 STATUSES = ["Not started", "In progress", "Blocked", "Done"]
 ITEM_STATUSES = ["To choose", "Shortlisted", "Quoted", "Ordered", "Delivered", "Installed"]
 COMPANY_KINDS = ["Contractor", "Supplier", "Both"]
+PEOPLE_STATUSES = ["Active", "Deactivated", "Archived"]
+QUOTE_STATUSES = ["Requested", "Received", "Accepted", "Declined"]
+SOURCES = ["ing", "own"]                     # which pot an invoice is paid from; "" = not decided
+VERSION = 2
 
 DEFAULT_LISTS = {
     "categories": [["Heating", "Heizung"], ["Plumbing", "Sanitär"], ["Electrics", "Elektrik"],
@@ -67,8 +71,6 @@ DEFAULT_LISTS = {
     "kinds": ["email", "call", "meeting", "site visit", "letter", "note"],
     "units": ["pcs", "Stk", "m²", "lfm", "m", "set", "tin", "roll", "pack", "pallet", "hour"],
 }
-DEFAULT_PURCHASE = ["Purchase price (Kaufpreis)", "Property transfer tax (Grunderwerbsteuer)",
-                    "Notary (Notar)", "Land registry (Grundbuch)", "Estate agent (Makler)"]
 
 LOCK = threading.RLock()
 DB = None
@@ -157,8 +159,8 @@ def money(x):
 
 def fresh_db():
     return {
-        "version": 1,
-        "budget": 0, "purchaseBudget": 0,
+        "version": VERSION,
+        "funds": {"ing": 0, "own": 0}, "purchaseBudget": 0,
         "lists": {
             "categories": [{"name": n, "de": de, "budget": 0} for n, de in DEFAULT_LISTS["categories"]],
             "rooms": [{"name": n, "de": de, "floor": f} for n, de, f in DEFAULT_LISTS["rooms"]],
@@ -167,8 +169,7 @@ def fresh_db():
             "kinds": list(DEFAULT_LISTS["kinds"]),
             "units": list(DEFAULT_LISTS["units"]),
         },
-        "tasks": [], "materials": [], "contractors": [], "log": [], "payments": [],
-        "purchase": [{"id": uid(), "item": x, "amount": 0, "due": "", "notes": ""} for x in DEFAULT_PURCHASE],
+        "tasks": [], "materials": [], "contractors": [], "log": [], "quotes": [], "invoices": [],
     }
 
 
@@ -177,7 +178,12 @@ def normalize(db):
     if not isinstance(db, dict):
         raise ValueError("That file is not a tracker backup.")
     base = fresh_db()
-    out = {"version": 1, "budget": money(num(db.get("budget"))), "purchaseBudget": money(num(db.get("purchaseBudget")))}
+    old = int(num(db.get("version")) or 1)
+    if old > VERSION:
+        raise ValueError("That file comes from a newer version of the tracker. Update the App first.")
+    funds = db.get("funds") if isinstance(db.get("funds"), dict) else {}
+    out = {"version": VERSION, "funds": {k: money(num(funds.get(k))) for k in SOURCES},
+           "purchaseBudget": money(num(db.get("purchaseBudget")))}
     L = db.get("lists") if isinstance(db.get("lists"), dict) else {}
     lists = {}
     for key in ("categories", "rooms", "floors"):
@@ -199,8 +205,8 @@ def normalize(db):
         rows = L.get(key) if isinstance(L.get(key), list) else base["lists"][key]
         lists[key] = [s(x, 200) for x in rows if s(x)]
     out["lists"] = lists
-    for key in ("tasks", "materials", "contractors", "log", "payments", "purchase"):
-        rows = db.get(key) if isinstance(db.get(key), list) else (base[key] if key == "purchase" else [])
+    for key in ("tasks", "materials", "contractors", "log", "quotes", "invoices") + (("payments", "purchase") if old < 2 else ()):
+        rows = db.get(key) if isinstance(db.get(key), list) else []
         seen, clean = set(), []
         for r in rows:
             if not isinstance(r, dict):
@@ -211,7 +217,115 @@ def normalize(db):
             seen.add(r["id"])
             clean.append(r)
         out[key] = clean
+    if old < 2:
+        upgrade_1_to_2(out, num(db.get("budget")))
     return out
+
+
+TRADE_WORDS = (("fenster", ("window", "fenster")), ("küche", ("kitchen", "küche")), ("dach", ("roof", "dach")),
+               ("elektr", ("electric", "elektr")), ("heizung", ("heat", "heiz")), ("energie", ("heat", "heiz")),
+               ("schornstein", ("heat", "heiz")), ("install", ("plumb", "sanitär")), ("fliesen", ("bath", "bad")),
+               ("maler", ("wall", "wänd")), ("boden", ("floor", "böden")), ("garten", ("garden", "garten")))
+
+
+def guess_category(db, name, trade):
+    """The category most of a contact's tasks are in, else the one its trade suggests."""
+    seen = {}
+    for t in db["tasks"]:
+        if name and s(t.get("who")) == name and s(t.get("cat")):
+            seen[s(t["cat"])] = seen.get(s(t["cat"]), 0) + 1
+    if seen:
+        return max(seen, key=seen.get)
+    for word, wants in TRADE_WORDS:
+        if word in trade.lower():
+            for c in db["lists"]["categories"]:
+                if any(w in (c["name"] + " " + c.get("de", "")).lower() for w in wants):
+                    return c["name"]
+    return ""
+
+
+def upgrade_1_to_2(db, budget):
+    """Version 1 had payments, an invoiced amount on each task and one quote on each contact.
+    Version 2 keeps quotes and invoices as records of their own."""
+    db["funds"] = {"ing": 0, "own": money(budget)}         # split by hand in Settings afterwards
+    payments, purchase = db.pop("payments", []), db.pop("purchase", [])
+    tasks = {t["id"]: t for t in db["tasks"]}
+    mats = {m["id"]: m for m in db["materials"]}
+    costs = {x["id"]: x for x in purchase}
+    paid, first = {}, set()
+    invoices = db["invoices"]
+
+    def refund_of(t):
+        if t["id"] in first or not num(t.get("refund")):
+            return {}
+        first.add(t["id"])
+        return {"programme": s(t.get("programme")), "refund": money(num(t.get("refund"))), "refundManual": True,
+                "refApplied": b(t.get("refApplied")), "refReceived": b(t.get("refReceived"))}
+
+    for p in payments:
+        amount = money(num(p.get("amount")))
+        if amount <= 0:
+            continue
+        ref = s(p.get("ref"))
+        t, m, x = tasks.get(ref), mats.get(ref), costs.get(ref)
+        paid[ref] = paid.get(ref, 0) + amount
+        area = "Purchase" if s(p.get("area")) == "Purchase" else "Renovation"
+        inv = {"id": p["id"], "number": "", "who": s(p.get("to")), "what": s(p.get("name")), "date": d(p.get("date")), "due": "",
+               "paid": True, "paidDate": d(p.get("date")), "amount": amount, "area": area, "cat": "",
+               "source": "own" if area == "Renovation" else "", "submitted": False, "note": s(p.get("note"))}
+        if t:
+            inv.update({"what": s(t.get("desc")), "taskId": ref, "cat": s(t.get("cat")), "who": inv["who"] or s(t.get("who")),
+                        "source": "ing" if b(t.get("loan")) else "own", "submitted": b(t.get("submitted"))})
+            inv.update(refund_of(t))
+        elif m:
+            inv.update({"what": s(m.get("item")), "materialId": ref, "cat": s(m.get("cat")), "who": inv["who"] or s(m.get("supplier"))})
+        elif x:
+            inv["what"] = s(x.get("item"))
+        invoices.append(inv)
+    # invoiced but not (fully) paid, and purchase costs still to pay: open invoices
+    for t in list(db["tasks"]):
+        rest = round(num(t.get("actual")) - paid.get(t["id"], 0), 2)
+        if rest >= 1:
+            invoices.append(dict({"id": uid(), "number": "", "who": s(t.get("who")), "what": s(t.get("desc")), "date": "", "due": d(t.get("end")),
+                                  "paid": False, "paidDate": "", "amount": money(rest), "area": "Renovation", "cat": s(t.get("cat")),
+                                  "taskId": t["id"], "source": "ing" if b(t.get("loan")) else "", "submitted": b(t.get("submitted")), "note": ""},
+                                 **refund_of(t)))
+        if num(t.get("refund")) and t["id"] not in first:
+            t["notes"] = (s(t.get("notes")) + "\nRefund expected: %s € %s" % (money(num(t["refund"])), s(t.get("programme")))).strip()
+    for x in purchase:
+        rest = round(num(x.get("amount")) - paid.get(x["id"], 0), 2)
+        if rest >= 1:
+            invoices.append({"id": uid(), "number": "", "who": "", "what": s(x.get("item")), "date": "", "due": d(x.get("due")), "paid": False,
+                             "paidDate": "", "amount": money(rest), "area": "Purchase", "cat": "", "source": "", "submitted": False, "note": s(x.get("notes"))})
+    for c in db["contractors"]:
+        amount, agreed = money(num(c.get("quote"))), b(c.get("agreed"))
+        if amount or agreed:
+            cat = guess_category(db, s(c.get("name")), s(c.get("trade")))
+            db["quotes"].append({"id": uid(), "who": s(c.get("name")), "work": cat or s(c.get("trade")) or "Quote", "number": "", "date": "",
+                                 "amount": amount, "status": "Accepted" if agreed else "Received", "cat": cat, "programme": s(c.get("programme")),
+                                 "rate": 0, "file": s(c.get("docs")), "note": ""})
+            # a contact marked paid, and one paid invoice in its category without a name: they belong together
+            loose = [i for i in invoices if i["paid"] and not i["who"] and i["area"] == "Renovation" and i["cat"] == cat]
+            if agreed and b(c.get("paid")) and cat and len(loose) == 1:
+                loose[0].update({"who": s(c.get("name")), "quoteId": db["quotes"][-1]["id"]})
+        c["status"] = "Active"
+        for k in ("quote", "agreed", "loan", "submitted", "paid", "programme", "refApplied", "refReceived"):
+            c.pop(k, None)
+    for t in db["tasks"]:
+        for k in ("actual", "loan", "submitted", "programme", "refund", "refApplied", "refReceived"):
+            t.pop(k, None)
+    # the purchase has a budget of its own, so a category for it would count it twice
+    used = {s(r.get("cat")).lower() for r in db["tasks"] + db["materials"] + db["quotes"]}
+    for c in list(db["lists"]["categories"]):
+        if c["name"].lower() == "house purchase":
+            if not num(db.get("purchaseBudget")):
+                db["purchaseBudget"] = c.get("budget", 0)
+            if "house purchase" in used:
+                c["budget"] = 0
+            else:
+                db["lists"]["categories"].remove(c)
+    for inv in invoices:
+        sync_pay_task(db, inv)
 
 
 def write_json(path, data):
@@ -226,7 +340,12 @@ def load():
     os.makedirs(HISTORY, exist_ok=True)
     if os.path.exists(STORE):
         with open(STORE, encoding="utf-8") as f:
-            DB = normalize(json.load(f))
+            raw = json.load(f)
+        DB = normalize(raw)
+        if int(num(raw.get("version")) or 1) < VERSION:      # keep the old file as an undo point, then move on
+            write_json(os.path.join(HISTORY, time.strftime("%Y%m%d-%H%M%S") + "-before-upgrade.json"), raw)
+            write_json(STORE, DB)
+            log_change("Tracker", "Upgraded to quotes and invoices (%d quotes, %d invoices)" % (len(DB["quotes"]), len(DB["invoices"])))
     else:
         DB = fresh_db()
         DB["empty"] = True            # a brand-new store: the page offers to import a backup
@@ -281,93 +400,82 @@ def options():
 
 # ─────────────── what the page sees ───────────────
 
+def invoice_refund(i):
+    return num(i.get("refund")) if b(i.get("refundManual")) else round(num(i.get("amount")) * num(i.get("rate")) / 100, 2)
+
+
 def state(db, who=""):
     L = db["lists"]
-    paid = {}
-    for p in db["payments"]:
-        k = s(p.get("ref"))
-        if k:
-            paid[k] = paid.get(k, 0) + num(p.get("amount"))
-    names = {}
-    for t in db["tasks"]:
-        names[t["id"]] = s(t.get("desc"))
-    for m in db["materials"]:
-        names[m["id"]] = s(m.get("item"))
-    for x in db["purchase"]:
-        names[x["id"]] = s(x.get("item"))
     floor_of = {}
     for r in L["rooms"]:
         floor_of.setdefault(r["name"], r.get("floor", ""))
+    task_ids = {t["id"] for t in db["tasks"]}
+    mat_ids = {m["id"] for m in db["materials"]}
+    quote_ids = {q["id"] for q in db["quotes"]}
+    inv_ids = {i["id"] for i in db["invoices"]}
+    pick = lambda v, ok, other: s(v) if s(v) in ok else other
 
     tasks = []
-    task_ids = {t["id"] for t in db["tasks"]}
     for t in db["tasks"]:
         room = s(t.get("room"))
-        pa = round(paid.get(t["id"], 0), 2)
-        inv = num(t.get("actual"))
         tasks.append({
             "id": t["id"], "cat": s(t.get("cat")), "desc": s(t.get("desc")), "room": room,
             "floor": floor_of.get(room, "") if room in floor_of else s(t.get("floor")),
-            "status": s(t.get("status")) if s(t.get("status")) in STATUSES else "Not started",
+            "status": pick(t.get("status"), STATUSES, "Not started"),
             "trade": s(t.get("trade")), "who": s(t.get("who")),
             "start": d(t.get("start")), "end": d(t.get("end")),
-            "qty": num(t.get("qty")), "est": num(t.get("est")), "actual": inv,
-            "loan": b(t.get("loan")), "submitted": b(t.get("submitted")),
-            "paid": pa > 0 and pa >= inv - 0.005, "paidAmt": pa,
-            "programme": s(t.get("programme")), "refund": num(t.get("refund")),
-            "refApplied": b(t.get("refApplied")), "refReceived": b(t.get("refReceived")),
+            "qty": num(t.get("qty")), "est": num(t.get("est")),
             "deps": [x for x in (t.get("deps") or []) if x in task_ids and x != t["id"]],
             "depNote": s(t.get("depNote")), "notes": s(t.get("notes")),
+            "invoiceId": pick(t.get("invoiceId"), inv_ids, ""),
         })
     materials = []
     for m in db["materials"]:
         q, u = num(m.get("qty")), num(m.get("unitCost"))
-        total = round((q or 1) * u, 2) if u else 0
-        pa = round(paid.get(m["id"], 0), 2)
         materials.append({
             "id": m["id"], "item": s(m.get("item")), "cat": s(m.get("cat")), "room": s(m.get("room")),
             "product": s(m.get("product")), "details": s(m.get("details")), "supplier": s(m.get("supplier")),
-            "link": s(m.get("link")), "qty": q, "unit": s(m.get("unit")), "unitCost": u, "total": total,
-            "status": s(m.get("status")) if s(m.get("status")) in ITEM_STATUSES else "To choose",
-            "due": d(m.get("due")), "forTask": s(m.get("forTask")) if s(m.get("forTask")) in task_ids else "",
-            "photo": s(m.get("photo")), "paid": pa > 0 and pa >= total - 0.005, "paidAmt": pa,
-            "notes": s(m.get("notes")),
+            "link": s(m.get("link")), "qty": q, "unit": s(m.get("unit")), "unitCost": u,
+            "total": round((q or 1) * u, 2) if u else 0,
+            "status": pick(m.get("status"), ITEM_STATUSES, "To choose"),
+            "due": d(m.get("due")), "forTask": pick(m.get("forTask"), task_ids, ""),
+            "photo": s(m.get("photo")), "notes": s(m.get("notes")),
         })
     contractors = [{
-        "id": c["id"], "name": s(c.get("name")), "kind": s(c.get("kind")) if s(c.get("kind")) in COMPANY_KINDS else "Contractor",
+        "id": c["id"], "name": s(c.get("name")), "kind": pick(c.get("kind"), COMPANY_KINDS, "Contractor"),
+        "status": pick(c.get("status"), PEOPLE_STATUSES, "Active"),
         "trade": s(c.get("trade")), "phone": s(c.get("phone")), "email": s(c.get("email")), "site": s(c.get("site")),
-        "docs": s(c.get("docs")), "quote": num(c.get("quote")), "agreed": b(c.get("agreed")), "loan": b(c.get("loan")),
-        "submitted": b(c.get("submitted")), "paid": b(c.get("paid")), "programme": s(c.get("programme")),
-        "refApplied": b(c.get("refApplied")), "refReceived": b(c.get("refReceived")), "notes": s(c.get("notes")),
+        "docs": s(c.get("docs")), "notes": s(c.get("notes")),
     } for c in db["contractors"] if s(c.get("name"))]
     log = [{
         "id": e["id"], "who": s(e.get("who")), "date": d(e.get("date")), "kind": s(e.get("kind")) or "email",
         "subject": s(e.get("subject")), "summary": s(e.get("summary")), "agreed": s(e.get("agreed")),
         "amount": num(e.get("amount")), "open": s(e.get("open")),
     } for e in db["log"] if s(e.get("who"))]
-    payments = []
-    for p in db["payments"]:
-        amt = num(p.get("amount"))
-        if not amt:
-            continue
-        ref = s(p.get("ref"))
-        kind = s(p.get("kind")) if s(p.get("kind")) in ("task", "fixture", "purchase") else "other"
-        payments.append({
-            "id": p["id"], "date": d(p.get("date")), "amount": amt,
-            "area": "Purchase" if s(p.get("area")) == "Purchase" else "Renovation",
-            "kind": kind, "ref": ref, "name": names.get(ref) or s(p.get("name")),
-            "to": s(p.get("to")), "note": s(p.get("note")),
-        })
-    purchase = [{
-        "id": x["id"], "item": s(x.get("item")), "amount": num(x.get("amount")), "due": d(x.get("due")),
-        "notes": s(x.get("notes")), "paidAmt": round(paid.get(x["id"], 0), 2),
-    } for x in db["purchase"] if s(x.get("item"))]
+    quotes = [{
+        "id": q["id"], "who": s(q.get("who")), "work": s(q.get("work")), "number": s(q.get("number")), "date": d(q.get("date")),
+        "amount": num(q.get("amount")), "status": pick(q.get("status"), QUOTE_STATUSES, "Received"), "cat": s(q.get("cat")),
+        "programme": s(q.get("programme")), "rate": num(q.get("rate")), "file": s(q.get("file")), "note": s(q.get("note")),
+    } for q in db["quotes"]]
+    invoices = [{
+        "id": i["id"], "number": s(i.get("number")), "who": s(i.get("who")), "what": s(i.get("what")), "date": d(i.get("date")),
+        "due": d(i.get("due")), "paid": b(i.get("paid")), "paidDate": d(i.get("paidDate")), "amount": num(i.get("amount")),
+        "area": "Purchase" if s(i.get("area")) == "Purchase" else "Renovation", "cat": s(i.get("cat")),
+        "source": pick(i.get("source"), SOURCES, ""), "submitted": b(i.get("submitted")),
+        "quoteId": pick(i.get("quoteId"), quote_ids, ""), "taskId": pick(i.get("taskId"), task_ids, ""),
+        "materialId": pick(i.get("materialId"), mat_ids, ""),
+        "programme": s(i.get("programme")), "rate": num(i.get("rate")), "refund": invoice_refund(i),
+        "refundManual": b(i.get("refundManual")), "refApplied": b(i.get("refApplied")), "refReceived": b(i.get("refReceived")),
+        "file": s(i.get("file")), "note": s(i.get("note")),
+    } for i in db["invoices"] if num(i.get("amount"))]
+    funds = {k: num(db["funds"].get(k)) for k in SOURCES}
     return {
-        "budget": num(db.get("budget")), "purchaseBudget": num(db.get("purchaseBudget")),
-        "purchase": purchase, "payments": payments,
+        "funds": funds, "budget": funds["ing"] + funds["own"], "purchaseBudget": num(db.get("purchaseBudget")),
+        "quotes": quotes, "invoices": invoices,
         "categories": [c["name"] for c in L["categories"]],
         "catBudget": {c["name"]: num(c.get("budget")) for c in L["categories"]},
         "statuses": STATUSES, "itemStatuses": ITEM_STATUSES, "companyKinds": COMPANY_KINDS,
+        "peopleStatuses": PEOPLE_STATUSES, "quoteStatuses": QUOTE_STATUSES,
         "trades": L["trades"], "kinds": L["kinds"], "units": L["units"],
         "rooms": [{"name": r["name"], "de": r.get("de", ""), "floor": r.get("floor", "")} for r in L["rooms"]],
         "floors": [{"name": f["name"], "de": f.get("de", "")} for f in L["floors"]],
@@ -394,10 +502,7 @@ def task_fields(db, t, self_id):
         "status": s(t.get("status")) if s(t.get("status")) in STATUSES else "Not started",
         "trade": s(t.get("trade"), 200), "who": s(t.get("who"), 200),
         "start": d(t.get("start")), "end": d(t.get("end")),
-        "qty": money(num(t.get("qty"))), "est": money(num(t.get("est"))), "actual": money(num(t.get("actual"))),
-        "loan": b(t.get("loan")), "submitted": b(t.get("submitted")),
-        "programme": s(t.get("programme"), 200), "refund": money(num(t.get("refund"))),
-        "refApplied": b(t.get("refApplied")), "refReceived": b(t.get("refReceived")),
+        "qty": money(num(t.get("qty"))), "est": money(num(t.get("est"))),
         "deps": deps, "depNote": s(t.get("depNote"), 500), "notes": s(t.get("notes")),
     }
 
@@ -420,7 +525,137 @@ def op_saveTask(db, t):
         raise ValueError("A task needs a description.")
     existing = find(db["tasks"], t.get("id"))
     row, new = upsert(db["tasks"], t.get("id"), task_fields(db, t, existing["id"] if existing else ""))
+    inv = find(db["invoices"], row.get("invoiceId"))
+    if inv and b(inv.get("paid")) != (row["status"] == "Done"):       # the pay task and its invoice move together
+        inv["paid"] = row["status"] == "Done"
+        inv["paidDate"] = today() if inv["paid"] else ""
     return ("Added task “%s”" if new else "Saved task “%s”") % row["desc"]
+
+
+# ─────────────── quotes and invoices ───────────────
+
+def euros(v):
+    t = "{:,.2f}".format(num(v)).replace(",", "#").replace(".", ",").replace("#", ".")
+    return (t[:-3] if t.endswith(",00") else t) + " €"
+
+
+def sync_pay_task(db, inv):
+    """An invoice that isn't paid has a task to pay it; paying one finishes the other."""
+    row = next((t for t in db["tasks"] if t.get("invoiceId") == inv["id"]), None)
+    if b(inv.get("paid")):
+        if row:
+            row["status"] = "Done"
+        return
+    if row is None:
+        if b(inv.get("noTask")):
+            return
+        row = {"id": uid(), "invoiceId": inv["id"], "status": "Not started", "room": "", "floor": "", "trade": "", "start": "",
+               "qty": 0, "est": 0, "deps": [], "depNote": "", "notes": ""}
+        db["tasks"].append(row)
+    name = s(inv.get("number")) or s(inv.get("what"))
+    row["desc"] = "Pay invoice %s (%s%s)" % (name, s(inv.get("who")) + ", " if s(inv.get("who")) else "", euros(inv.get("amount")))
+    row.update({"cat": s(inv.get("cat")), "who": s(inv.get("who")), "end": d(inv.get("due"))})
+    if row.get("status") == "Done":
+        row["status"] = "Not started"
+
+
+def op_saveInvoice(db, x):
+    x = x or {}
+    amount = money(num(x.get("amount")))
+    if amount <= 0:
+        raise ValueError("Enter the amount of the invoice.")
+    who, what, number = s(x.get("who"), 200), s(x.get("what"), 300), s(x.get("number"), 100)
+    if not (who or what or number):
+        raise ValueError("Say who the invoice is from or what it is for.")
+    area = "Purchase" if s(x.get("area")) == "Purchase" else "Renovation"
+    paid = b(x.get("paid"))
+    source = s(x.get("source")) if s(x.get("source")) in SOURCES and area == "Renovation" else ""
+    ref = lambda key, coll: s(x.get(key)) if find(db[coll], x.get(key)) else ""
+    row, new = upsert(db["invoices"], x.get("id"), {
+        "number": number, "who": who, "what": what, "date": d(x.get("date")), "due": d(x.get("due")), "amount": amount,
+        "paid": paid, "paidDate": (d(x.get("paidDate")) or today()) if paid else "", "area": area, "cat": s(x.get("cat"), 200),
+        "source": source, "submitted": b(x.get("submitted")) and source == "ing",
+        "quoteId": ref("quoteId", "quotes"), "taskId": ref("taskId", "tasks"), "materialId": ref("materialId", "materials"),
+        "programme": s(x.get("programme"), 200), "rate": num(x.get("rate")), "refund": money(num(x.get("refund"))),
+        "refundManual": b(x.get("refundManual")), "refApplied": b(x.get("refApplied")) or b(x.get("refReceived")),
+        "refReceived": b(x.get("refReceived")), "file": s(x.get("file"), 2000), "note": s(x.get("note"), 2000),
+    })
+    sync_pay_task(db, row)
+    return "%s invoice %s, %s" % ("Added" if new else "Saved", number or what or who, euros(amount))
+
+
+def op_payInvoice(db, x):
+    x = x or {}
+    inv = find(db["invoices"], x.get("id"))
+    if not inv:
+        raise ValueError("That invoice no longer exists.")
+    inv["paid"] = b(x.get("paid"))
+    inv["paidDate"] = (d(x.get("date")) or today()) if inv["paid"] else ""
+    if "source" in x and s(inv.get("area")) != "Purchase":
+        inv["source"] = s(x.get("source")) if s(x.get("source")) in SOURCES else ""
+        if inv["source"] != "ing":
+            inv["submitted"] = False
+    sync_pay_task(db, inv)
+    return "Marked invoice %s as %s" % (s(inv.get("number")) or s(inv.get("what")) or s(inv.get("who")), "paid" if inv["paid"] else "not paid")
+
+
+def op_flagInvoice(db, x):
+    x = x or {}
+    inv = find(db["invoices"], x.get("id"))
+    key = s(x.get("field"))
+    if not inv or key not in ("submitted", "refApplied", "refReceived"):
+        raise ValueError("That invoice no longer exists.")
+    inv[key] = b(x.get("value"))
+    if key == "submitted" and inv[key]:
+        inv["source"] = "ing"
+    if key == "refReceived" and inv[key]:
+        inv["refApplied"] = True
+    return "Invoice %s: %s %s" % (s(inv.get("number")) or s(inv.get("what")), {"submitted": "sent to ING", "refApplied": "refund applied for",
+                                                                            "refReceived": "refund received"}[key], "yes" if inv[key] else "no")
+
+
+def decline_rivals(db, q):
+    n = 0
+    for o in db["quotes"]:
+        if o is not q and s(o.get("status")) in ("Requested", "Received") and s(o.get("cat")) == s(q.get("cat")) \
+                and s(o.get("work")).lower() == s(q.get("work")).lower():
+            o["status"] = "Declined"
+            n += 1
+    return n
+
+
+def op_saveQuote(db, x):
+    x = x or {}
+    who, work = s(x.get("who"), 200), s(x.get("work"), 300)
+    if not who:
+        raise ValueError("Say who the quote is from.")
+    if not work:
+        raise ValueError("Say what work the quote is for.")
+    row, new = upsert(db["quotes"], x.get("id"), {
+        "who": who, "work": work, "number": s(x.get("number"), 100), "date": d(x.get("date")), "amount": money(num(x.get("amount"))),
+        "status": s(x.get("status")) if s(x.get("status")) in QUOTE_STATUSES else "Received", "cat": s(x.get("cat"), 200),
+        "programme": s(x.get("programme"), 200), "rate": num(x.get("rate")), "file": s(x.get("file"), 2000), "note": s(x.get("note"), 2000),
+    })
+    n = decline_rivals(db, row) if row["status"] == "Accepted" and b(x.get("declineOthers")) else 0
+    return "%s quote from %s for “%s”%s" % ("Added" if new else "Saved", who, work, ", declined %d other" % n if n else "")
+
+
+def op_setContractorStatus(db, x):
+    x = x or {}
+    c = find(db["contractors"], x.get("id"))
+    if not c or s(x.get("status")) not in PEOPLE_STATUSES:
+        raise ValueError("That contact no longer exists.")
+    c["status"] = s(x.get("status"))
+    return "%s is now %s" % (s(c.get("name")), c["status"].lower())
+
+
+def op_setFunds(db, x):
+    x = x or {}
+    for k in SOURCES:
+        db["funds"][k] = money(num(x.get(k)))
+    db["purchaseBudget"] = money(num(x.get("purchase")))
+    return "Set the money available: ING %s, own %s, house purchase %s" % (
+        euros(db["funds"]["ing"]), euros(db["funds"]["own"]), euros(db["purchaseBudget"]))
 
 
 def op_saveContractor(db, x):
@@ -433,14 +668,12 @@ def op_saveContractor(db, x):
     row, new = upsert(db["contractors"], x.get("id"), {
         "name": name, "kind": s(x.get("kind")) if s(x.get("kind")) in COMPANY_KINDS else "Contractor",
         "trade": s(x.get("trade"), 200), "phone": s(x.get("phone"), 100), "email": s(x.get("email"), 200),
-        "site": s(x.get("site"), 1000), "docs": s(x.get("docs"), 1000), "quote": money(num(x.get("quote"))),
-        "agreed": b(x.get("agreed")), "loan": b(x.get("loan")), "submitted": b(x.get("submitted")),
-        "paid": b(x.get("paid")), "programme": s(x.get("programme"), 200),
-        "refApplied": b(x.get("refApplied")), "refReceived": b(x.get("refReceived")), "notes": s(x.get("notes")),
+        "site": s(x.get("site"), 1000), "docs": s(x.get("docs"), 1000), "notes": s(x.get("notes")),
+        "status": s(x.get("status")) if s(x.get("status")) in PEOPLE_STATUSES else (s(old.get("status")) if old else "") or "Active",
     })
     if was and was != name:
-        # tasks, correspondence, fixtures and payments point at a company by name: they follow a rename
-        for coll, field in (("tasks", "who"), ("log", "who"), ("materials", "supplier"), ("payments", "to")):
+        # tasks, correspondence, fixtures, quotes and invoices point at a company by name: they follow a rename
+        for coll, field in (("tasks", "who"), ("log", "who"), ("materials", "supplier"), ("quotes", "who"), ("invoices", "who")):
             for r in db[coll]:
                 if s(r.get(field)) == was:
                     r[field] = name
@@ -463,43 +696,6 @@ def op_saveMaterial(db, m):
         "photo": s(m.get("photo"), 2000), "notes": s(m.get("notes")),
     })
     return ("Added fixture “%s”" if new else "Saved fixture “%s”") % item
-
-
-def item_name(db, ref):
-    for coll, field in (("tasks", "desc"), ("materials", "item"), ("purchase", "item")):
-        r = find(db[coll], ref)
-        if r:
-            return s(r.get(field))
-    return ""
-
-
-def op_savePayment(db, p):
-    p = p or {}
-    amount = money(num(p.get("amount")))
-    if amount <= 0:
-        raise ValueError("Enter the amount that was paid.")
-    kind = s(p.get("kind"))
-    if kind not in ("task", "fixture", "purchase"):
-        kind = "other"
-    area = "Purchase" if kind == "purchase" or (kind == "other" and s(p.get("area")) == "Purchase") else "Renovation"
-    ref = "" if kind == "other" else s(p.get("ref"))
-    name = s(p.get("name"), 300) if kind == "other" else (item_name(db, ref) or s(p.get("name"), 300))
-    row, new = upsert(db["payments"], p.get("id"), {
-        "date": d(p.get("date")), "amount": amount, "area": area, "kind": kind, "ref": ref,
-        "name": name, "to": s(p.get("to"), 200), "note": s(p.get("note"), 500),
-    })
-    return ("Recorded a payment of %s € for “%s”" if new else "Changed a payment of %s € for “%s”") % (amount, name or "other")
-
-
-def op_savePurchaseCost(db, x):
-    x = x or {}
-    item = s(x.get("item"), 300)
-    if not item:
-        raise ValueError("A purchase cost needs a name.")
-    row, new = upsert(db["purchase"], x.get("id"), {
-        "item": item, "amount": money(num(x.get("amount"))), "due": d(x.get("due")), "notes": s(x.get("notes")),
-    })
-    return ("Added purchase cost “%s”" if new else "Saved purchase cost “%s”") % item
 
 
 def op_saveEntry(db, e):
@@ -525,9 +721,9 @@ def drop_task_links(db, tid):
 
 
 SHEETS = {"Tasks": "tasks", "Contractors": "contractors", "Correspondence": "log",
-          "Materials": "materials", "Payments": "payments", "Purchase": "purchase"}
+          "Materials": "materials", "Quotes": "quotes", "Invoices": "invoices"}
 NOUNS = {"tasks": "task", "contractors": "contact", "log": "correspondence entry",
-         "materials": "fixture", "payments": "payment", "purchase": "purchase cost"}
+         "materials": "fixture", "quotes": "quote", "invoices": "invoice"}
 
 
 def op_deleteRow(db, p):
@@ -542,65 +738,19 @@ def op_deleteRow(db, p):
     db[coll] = [r for r in db[coll] if r.get("id") != rid]
     if coll == "tasks":
         drop_task_links(db, rid)
-    label = row.get("desc") or row.get("name") or row.get("item") or row.get("subject") or ""
+        inv = find(db["invoices"], row.get("invoiceId"))
+        if inv:
+            inv["noTask"] = True                  # deleted on purpose: don't make it again
+    if coll == "invoices":
+        for t in [t for t in db["tasks"] if t.get("invoiceId") == rid]:
+            db["tasks"].remove(t)
+            drop_task_links(db, t["id"])
+    label = row.get("desc") or row.get("name") or row.get("item") or row.get("subject") or row.get("work") or row.get("number") or row.get("what") or ""
     return "Deleted %s%s" % (NOUNS[coll], " “%s”" % label if label else "")
 
 
-def op_setBudget(db, v):
-    db["budget"] = money(num(v))
-    return "Set the renovation budget to %s €" % db["budget"]
-
-
-def op_setPurchaseBudget(db, v):
-    db["purchaseBudget"] = money(num(v))
-    return "Set the house purchase budget to %s €" % db["purchaseBudget"]
-
-
-def op_setCategoryBudget(db, p):
-    p = p or {}
-    want = s(p.get("category"))
-    for c in db["lists"]["categories"]:
-        if c["name"] == want:
-            c["budget"] = money(num(p.get("amount")))
-            return "Set the budget for %s to %s €" % (want, c["budget"])
-    raise ValueError("That category no longer exists.")
-
-
-def op_moveToPurchase(db, p):
-    """Tasks or fixtures entered under the renovation that belong to buying the house."""
-    p = p or {}
-    moved = {}
-    for coll, ids in (("tasks", p.get("tasks") or []), ("materials", p.get("materials") or [])):
-        want = {s(x) for x in ids}
-        keep = []
-        for r in db[coll]:
-            if r["id"] not in want:
-                keep.append(r)
-                continue
-            if coll == "tasks":
-                who = s(r.get("who"))
-                item, amount, due = s(r.get("desc")), num(r.get("actual")) or num(r.get("est")), d(r.get("end"))
-                notes = [s(r.get("notes")), "with " + who if who else "", "moved from the renovation tasks"]
-            else:
-                q, u, sup = num(r.get("qty")), num(r.get("unitCost")), s(r.get("supplier"))
-                item, amount, due = s(r.get("item")), ((q or 1) * u if u else 0), d(r.get("due"))
-                notes = [s(r.get("notes")), "from " + sup if sup else "", "moved from the renovation fixtures"]
-            new = {"id": uid(), "item": item, "amount": money(amount), "due": due, "notes": " · ".join(x for x in notes if x)}
-            db["purchase"].append(new)
-            moved[r["id"]] = new["id"]
-        db[coll] = keep
-    for pay in db["payments"]:
-        to = moved.get(s(pay.get("ref")))
-        if to:
-            pay.update({"area": "Purchase", "kind": "purchase", "ref": to})
-    for old in moved:
-        drop_task_links(db, old)
-    n = len(moved)
-    return "Moved %d item%s to the house purchase" % (n, "" if n == 1 else "s") if n else ""
-
-
 LIST_REFS = {
-    "categories": (("tasks", "cat"), ("materials", "cat")),
+    "categories": (("tasks", "cat"), ("materials", "cat"), ("quotes", "cat"), ("invoices", "cat")),
     "rooms": (("tasks", "room"), ("materials", "room")),
     "floors": (("tasks", "floor"),),
     "trades": (("tasks", "trade"), ("contractors", "trade")),
@@ -667,9 +817,14 @@ def op_applyImport(db, p):
         if s(m.get("item")):
             op_saveMaterial(db, dict(m, id=""))
             n += 1
-    if num(p.get("budget")) > 0:
-        db["budget"] = money(num(p.get("budget")))
-        n += 1
+    for q in p.get("quotes") or []:
+        if s(q.get("who")):
+            op_saveQuote(db, dict(q, id="", work=s(q.get("work")) or s(q.get("cat")) or "Quote"))
+            n += 1
+    for i in p.get("invoices") or []:
+        if num(i.get("amount")) > 0:
+            op_saveInvoice(db, dict(i, id=""))
+            n += 1
     return "Added %d item%s read from a file" % (n, "" if n == 1 else "s") if n else ""
 
 
@@ -677,7 +832,7 @@ def op_importBackup(db, data):
     new = normalize(data)
     db.clear()
     db.update(new)
-    return "Loaded a backup (%d tasks, %d contacts, %d payments)" % (len(new["tasks"]), len(new["contractors"]), len(new["payments"]))
+    return "Loaded a backup (%d tasks, %d contacts, %d invoices)" % (len(new["tasks"]), len(new["contractors"]), len(new["invoices"]))
 
 
 def op_restore(db, name):
@@ -770,14 +925,14 @@ def op_getHistory(db, _):
 
 READS = {"getState": None, "suggestDates": op_suggestDates, "getHistory": op_getHistory}
 WRITES = {
-    "saveTask": op_saveTask, "saveContractor": op_saveContractor, "saveMaterial": op_saveMaterial,
-    "savePayment": op_savePayment, "savePurchaseCost": op_savePurchaseCost, "saveEntry": op_saveEntry,
-    "deleteRow": op_deleteRow, "setBudget": op_setBudget, "setPurchaseBudget": op_setPurchaseBudget,
-    "setCategoryBudget": op_setCategoryBudget, "moveToPurchase": op_moveToPurchase, "saveLists": op_saveLists,
+    "saveTask": op_saveTask, "saveContractor": op_saveContractor, "saveMaterial": op_saveMaterial, "saveEntry": op_saveEntry,
+    "saveQuote": op_saveQuote, "saveInvoice": op_saveInvoice, "payInvoice": op_payInvoice, "flagInvoice": op_flagInvoice,
+    "setContractorStatus": op_setContractorStatus, "setFunds": op_setFunds,
+    "deleteRow": op_deleteRow, "saveLists": op_saveLists,
     "applyImport": op_applyImport, "importBackup": op_importBackup, "restore": op_restore,
 }
 # changes that remove or replace a lot: always keep an undo point right before them
-BIG = {"deleteRow", "moveToPurchase", "saveLists", "applyImport", "importBackup", "restore"}
+BIG = {"deleteRow", "saveLists", "applyImport", "importBackup", "restore"}
 
 
 def dispatch(fn, arg, who):
@@ -834,7 +989,7 @@ def extract(files, who):
         raise ValueError("Those files can't be read. Use screenshots, photos, PDFs, CSV or text.")
     content.append({"type": "text", "text": PROMPT.format(today=today(), cats=cats, rooms=rooms, trades=trades,
                                                           people=people or "none yet", have=have or "none yet")})
-    body = json.dumps({"model": model, "max_tokens": 6000, "messages": [{"role": "user", "content": content}]}).encode()
+    body = json.dumps({"model": model, "max_tokens": 8000, "messages": [{"role": "user", "content": content}]}).encode()
     req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, method="POST", headers={
         "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
     try:
@@ -858,12 +1013,12 @@ def extract(files, who):
     cat_names = {c["name"] for c in L["categories"]}
     room_names = {r["name"] for r in L["rooms"]}
     fix = lambda v, ok: s(v) if s(v) in ok else ""
-    out = {"budget": num(j.get("budget")) or 0, "note": s(j.get("note"), 500), "tasks": [], "materials": [], "contractors": []}
+    out = {"note": s(j.get("note"), 500), "tasks": [], "materials": [], "contractors": [], "quotes": [], "invoices": []}
     for t in j.get("tasks") or []:
         if isinstance(t, dict) and s(t.get("desc")):
             out["tasks"].append({"desc": s(t.get("desc"), 300), "cat": fix(t.get("cat"), cat_names), "room": fix(t.get("room"), room_names),
                                  "trade": s(t.get("trade"), 100), "who": s(t.get("who"), 200), "start": d(t.get("start")), "end": d(t.get("end")),
-                                 "est": money(num(t.get("est"))), "actual": money(num(t.get("actual"))), "notes": s(t.get("notes"), 2000)})
+                                 "est": money(num(t.get("est"))), "notes": s(t.get("notes"), 2000)})
     for m in j.get("materials") or []:
         if isinstance(m, dict) and s(m.get("item")):
             out["materials"].append({"item": s(m.get("item"), 300), "cat": fix(m.get("cat"), cat_names), "room": fix(m.get("room"), room_names),
@@ -874,36 +1029,48 @@ def extract(files, who):
         if isinstance(c, dict) and s(c.get("name")):
             out["contractors"].append({"name": s(c.get("name"), 200), "kind": s(c.get("kind")) if s(c.get("kind")) in COMPANY_KINDS else "Contractor",
                                        "trade": s(c.get("trade"), 100), "phone": s(c.get("phone"), 60), "email": s(c.get("email"), 200),
-                                       "site": s(c.get("site"), 500), "quote": money(num(c.get("quote"))), "notes": s(c.get("notes"), 2000)})
+                                       "site": s(c.get("site"), 500), "notes": s(c.get("notes"), 2000)})
+    for q in j.get("quotes") or []:
+        if isinstance(q, dict) and s(q.get("who")):
+            out["quotes"].append({"who": s(q.get("who"), 200), "work": s(q.get("work"), 200), "number": s(q.get("number"), 100), "date": d(q.get("date")),
+                                  "amount": money(num(q.get("amount"))), "cat": fix(q.get("cat"), cat_names), "status": "Received", "note": s(q.get("note"), 2000)})
+    for i in j.get("invoices") or []:
+        if isinstance(i, dict) and num(i.get("amount")) > 0:
+            out["invoices"].append({"who": s(i.get("who"), 200), "what": s(i.get("what"), 300), "number": s(i.get("number"), 100), "date": d(i.get("date")),
+                                    "due": d(i.get("due")), "amount": money(num(i.get("amount"))), "cat": fix(i.get("cat"), cat_names), "note": s(i.get("note"), 2000)})
     return out
 
 
-PROMPT = """You are filling in a German house-renovation tracker (house: Köpengarten 11, Swisttal-Odendorf). Today is {today}.
+PROMPT = """You are filling in a German house-renovation tracker. Today is {today}.
 The attached files may be screenshots, photos, PDFs or CSV/text: contractor quotes (Angebot, Kostenvoranschlag), invoices (Rechnung),
 product pages, shopping lists, handwritten notes, chats, spreadsheets.
 
-Find three kinds of things:
-- tasks: work someone has to do (labour). A quote or invoice line for work is a task.
-- materials: things to buy, i.e. fixtures and finishes (a tile, a tap, a mirror, an appliance, flooring), often from a product page or shop.
-- contractors: companies or people who do work or sell things, with their contact details and the total quoted.
+Find:
+- quotes: one record for each quote (Angebot), with its gross total. Not one per position.
+- invoices: one record for each invoice (Rechnung, Abschlagsrechnung), with the gross amount to pay.
+- contractors: the companies or people behind them, with their contact details.
+- tasks: things someone still has to do, from notes, lists or chats. Do not turn the positions of a quote or invoice into tasks.
+- materials: things to buy, i.e. fixtures and finishes (a tile, a tap, a mirror, an appliance), often from a product page or shop.
 
 Answer with ONLY one JSON object, no prose and no code fences, in exactly this shape:
-{{"note": string, "budget": number|null,
- "tasks": [{{"desc": string, "cat": string, "room": string, "trade": string, "who": string, "start": "YYYY-MM-DD"|"", "end": "YYYY-MM-DD"|"", "est": number, "actual": number, "notes": string}}],
- "materials": [{{"item": string, "cat": string, "room": string, "product": string, "details": string, "supplier": string, "link": string, "qty": number, "unit": string, "unitCost": number, "notes": string}}],
- "contractors": [{{"name": string, "kind": "Contractor"|"Supplier"|"Both", "trade": string, "phone": string, "email": string, "site": string, "quote": number, "notes": string}}]}}
+{{"note": string,
+ "quotes": [{{"who": string, "work": string, "number": string, "date": "YYYY-MM-DD"|"", "amount": number, "cat": string, "note": string}}],
+ "invoices": [{{"who": string, "what": string, "number": string, "date": "YYYY-MM-DD"|"", "due": "YYYY-MM-DD"|"", "amount": number, "cat": string, "note": string}}],
+ "contractors": [{{"name": string, "kind": "Contractor"|"Supplier"|"Both", "trade": string, "phone": string, "email": string, "site": string, "notes": string}}],
+ "tasks": [{{"desc": string, "cat": string, "room": string, "trade": string, "who": string, "start": "YYYY-MM-DD"|"", "end": "YYYY-MM-DD"|"", "est": number, "notes": string}}],
+ "materials": [{{"item": string, "cat": string, "room": string, "product": string, "details": string, "supplier": string, "link": string, "qty": number, "unit": string, "unitCost": number, "notes": string}}]}}
 
 Rules:
-- "note": one short English sentence saying what the file is (e.g. "Roof quote from Büschkes, 14 positions, 97,000 € gross").
+- "note": one short English sentence saying what the file is (e.g. "Roof quote with 14 positions, 97,000 € gross").
+- "work": two to four English words for the work quoted, e.g. "Windows", "Roof renovation". "what": what the invoice is for, e.g. "First instalment (Abschlag 1)".
+- "due": the payment date; if the invoice only gives a period (zahlbar innerhalb 14 Tagen), add it to the invoice date.
 - "cat" must be one of: {cats}. "room" must be one of: {rooms}, or "" if the whole house or unclear.
 - "trade": prefer one of: {trades}.
 - "who" / "supplier": the company's name. Known contacts: {people}. Use the same spelling if it is one of them.
-- Amounts are numbers in EUR without symbols. German "1.234,56" means 1234.56. Use gross (brutto) amounts when both are shown.
-  A quote or estimate goes in "est" (actual 0); an invoice goes in "actual".
-- Group the small positions of one trade into a handful of meaningful tasks rather than copying every line; put the position numbers in "notes".
-- Do not invent anything that is not in the files. Skip subtotal and VAT lines.
-- "budget": only if the file states a total renovation budget or loan amount for the renovation, else null.
-- Task descriptions in English; keep German technical terms in brackets where useful.
+- Amounts are numbers in EUR without symbols. German "1.234,56" means 1234.56. Use gross (brutto) amounts.
+- In "note" of a quote, list the main positions with their amounts in one or two lines.
+- Do not invent anything that is not in the files.
+- Write descriptions in English; keep German technical terms in brackets where useful.
 Tasks already in the tracker (do not propose these again):
 {have}
 """
@@ -915,16 +1082,14 @@ def sheet_rows(db):
     st = state(db)
     T = lambda rows, cols: [[c[0] for c in cols]] + [[c[1](r) for c in cols] for r in rows]
     task_name = {t["id"]: t["desc"] for t in st["tasks"]}
+    quote_name = {q["id"]: q["work"] for q in st["quotes"]}
     yn = lambda v: "Yes" if v else "No"
     return [
         ("Tasks", T(st["tasks"], [
             ("Category", lambda r: r["cat"]), ("Task", lambda r: r["desc"]), ("Room", lambda r: r["room"]), ("Floor", lambda r: r["floor"]),
             ("Status", lambda r: r["status"]), ("Trade (Gewerk)", lambda r: r["trade"]), ("Contractor", lambda r: r["who"]),
             ("Start", lambda r: r["start"]), ("Target end", lambda r: r["end"]), ("How many", lambda r: r["qty"] or ""),
-            ("Estimated €", lambda r: r["est"] or ""), ("Invoiced €", lambda r: r["actual"] or ""), ("Bank loan", lambda r: yn(r["loan"])),
-            ("Invoice submitted", lambda r: yn(r["submitted"])), ("Paid", lambda r: yn(r["paid"])), ("Paid €", lambda r: r["paidAmt"] or ""),
-            ("Refund programme", lambda r: r["programme"]), ("Refund €", lambda r: r["refund"] or ""),
-            ("Refund applied", lambda r: yn(r["refApplied"])), ("Refund received", lambda r: yn(r["refReceived"])),
+            ("Estimated €", lambda r: r["est"] or ""),
             ("Depends on (tasks)", lambda r: " · ".join(task_name.get(x, x) for x in r["deps"])),
             ("Notes", lambda r: r["notes"]), ("ID", lambda r: r["id"])])),
         ("Fixtures", T(st["materials"], [
@@ -934,30 +1099,34 @@ def sheet_rows(db):
             ("Unit", lambda r: r["unit"]), ("Unit cost €", lambda r: r["unitCost"] or ""), ("Total €", lambda r: r["total"] or ""),
             ("Status", lambda r: r["status"]), ("Expected delivery", lambda r: r["due"]),
             ("For task", lambda r: task_name.get(r["forTask"], "")), ("Photo", lambda r: r["photo"]),
-            ("Paid €", lambda r: r["paidAmt"] or ""), ("Notes", lambda r: r["notes"]), ("ID", lambda r: r["id"])])),
+            ("Notes", lambda r: r["notes"]), ("ID", lambda r: r["id"])])),
         ("Contractors", T(st["contractors"], [
             ("Name / company", lambda r: r["name"]), ("Kind", lambda r: r["kind"]), ("Trade (Gewerk)", lambda r: r["trade"]),
             ("Phone", lambda r: r["phone"]), ("Email", lambda r: r["email"]), ("Website", lambda r: r["site"]),
-            ("Documents", lambda r: r["docs"]), ("Quoted €", lambda r: r["quote"] or ""), ("Agreed with", lambda r: yn(r["agreed"])),
-            ("Bank loan", lambda r: yn(r["loan"])), ("Invoice submitted", lambda r: yn(r["submitted"])), ("Paid", lambda r: yn(r["paid"])),
-            ("Refund programme", lambda r: r["programme"]), ("Refund applied", lambda r: yn(r["refApplied"])),
-            ("Refund received", lambda r: yn(r["refReceived"])), ("Notes", lambda r: r["notes"]), ("ID", lambda r: r["id"])])),
+            ("Documents", lambda r: r["docs"]), ("Status", lambda r: r["status"]), ("Notes", lambda r: r["notes"]), ("ID", lambda r: r["id"])])),
+        ("Quotes", T(st["quotes"], [
+            ("Contractor", lambda r: r["who"]), ("Work", lambda r: r["work"]), ("Number", lambda r: r["number"]), ("Date", lambda r: r["date"]),
+            ("Amount €", lambda r: r["amount"] or ""), ("Status", lambda r: r["status"]), ("Category", lambda r: r["cat"]),
+            ("Invoiced €", lambda r: sum(i["amount"] for i in st["invoices"] if i["quoteId"] == r["id"]) or ""),
+            ("Refund programme", lambda r: r["programme"]), ("Refund rate %", lambda r: r["rate"] or ""),
+            ("File", lambda r: r["file"]), ("Note", lambda r: r["note"]), ("ID", lambda r: r["id"])])),
+        ("Invoices", T(sorted(st["invoices"], key=lambda i: i["date"] or i["paidDate"] or "9999"), [
+            ("From", lambda r: r["who"]), ("Number", lambda r: r["number"]), ("What for", lambda r: r["what"]), ("Date", lambda r: r["date"]),
+            ("Due", lambda r: r["due"]), ("Amount €", lambda r: r["amount"]), ("Paid", lambda r: yn(r["paid"])), ("Paid on", lambda r: r["paidDate"]),
+            ("Paid from", lambda r: {"ing": "ING money", "own": "Own money"}.get(r["source"], "")), ("Sent to ING", lambda r: yn(r["submitted"])),
+            ("Area", lambda r: r["area"]), ("Category", lambda r: r["cat"]), ("Quote", lambda r: quote_name.get(r["quoteId"], "")),
+            ("Task", lambda r: task_name.get(r["taskId"], "")), ("Refund programme", lambda r: r["programme"]), ("Refund €", lambda r: r["refund"] or ""),
+            ("Refund applied", lambda r: yn(r["refApplied"])), ("Refund received", lambda r: yn(r["refReceived"])),
+            ("File", lambda r: r["file"]), ("Note", lambda r: r["note"]), ("ID", lambda r: r["id"])])),
         ("Correspondence", T(st["log"], [
             ("Contractor", lambda r: r["who"]), ("Date", lambda r: r["date"]), ("Kind", lambda r: r["kind"]),
             ("Subject", lambda r: r["subject"]), ("What it was about", lambda r: r["summary"]),
             ("Agreed (one per line)", lambda r: r["agreed"]), ("Amount named €", lambda r: r["amount"] or ""),
             ("Still open (one per line)", lambda r: r["open"]), ("ID", lambda r: r["id"])])),
-        ("Payments", T(sorted(st["payments"], key=lambda p: p["date"] or "9999"), [
-            ("Date", lambda r: r["date"]), ("Amount €", lambda r: r["amount"]), ("Area", lambda r: r["area"]),
-            ("Kind", lambda r: r["kind"]), ("For", lambda r: r["name"]), ("Paid to", lambda r: r["to"]),
-            ("Note", lambda r: r["note"]), ("ID", lambda r: r["id"])])),
-        ("Purchase", T(st["purchase"], [
-            ("Item", lambda r: r["item"]), ("Amount €", lambda r: r["amount"] or ""), ("Due", lambda r: r["due"]),
-            ("Paid €", lambda r: r["paidAmt"] or ""), ("Notes", lambda r: r["notes"]), ("ID", lambda r: r["id"])])),
         ("Categories", [["Category", "German", "Category budget €"]] +
          [[c["name"], c.get("de", ""), c.get("budget") or ""] for c in st["lists"]["categories"]]),
         ("Rooms", [["Room", "German", "Floor"]] + [[r["name"], r.get("de", ""), r.get("floor", "")] for r in st["lists"]["rooms"]]),
-        ("Budgets", [["Budget", "€"], ["Renovation", st["budget"]], ["House purchase", st["purchaseBudget"]]]),
+        ("Budgets", [["Budget", "€"], ["ING money", st["funds"]["ing"]], ["Own money", st["funds"]["own"]], ["Renovation in total", st["budget"]], ["House purchase", st["purchaseBudget"]]]),
     ]
 
 
@@ -1040,7 +1209,7 @@ def xlsx(sheets):
 # ─────────────── the web server ───────────────
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RenovationTracker/1"
+    server_version = "RenovationTracker/2"
 
     def log_message(self, fmt, *args):
         if DEV:

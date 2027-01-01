@@ -14,5 +14,9 @@ If the repository is made private again, add it as
 `https://cagh93:TOKEN@github.com/cagh93/ha-renovation-tracker` with a fine-grained token
 (this repository only, Contents: Read-only) in place of `TOKEN`.
 
+## Trying the test version
+Add `https://github.com/cagh93/ha-renovation-tracker#test` as a second repository. It installs as
+**Renovation Tracker (test)** next to the normal App, with its own separate data.
+
 ## Updating
 Change the code, raise `version` in `renovation_tracker/config.yaml`, push. Home Assistant offers the update.

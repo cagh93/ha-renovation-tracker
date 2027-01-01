@@ -1,5 +1,5 @@
-name: Renovation Tracker
-version: "1.0.0"
+name: Renovation Tracker (test)
+version: "1.1.0"
 slug: renovation_tracker
 description: Tasks, fixtures, contractors and money for the Köpengarten 11 renovation
 url: https://github.com/cagh93/ha-renovation-tracker
@@ -12,7 +12,7 @@ boot: auto
 ingress: true
 ingress_port: 8099
 panel_icon: mdi:home-edit-outline
-panel_title: Renovation
+panel_title: Renovation test
 panel_admin: false
 backup: hot
 options:

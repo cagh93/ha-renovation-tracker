@@ -11,17 +11,21 @@ Everyone with a user on this Home Assistant, admin or not. The History screen sh
 From outside your home it works through your normal Home Assistant address and the Companion app.
 
 ## First start
-The tracker starts empty. Open **Lists & backups → Backup & export → Load a backup** and choose
+The tracker starts empty. Open **Settings → Backup & Excel → Load a backup** and choose
 `tracker-import.json` (made from the Google Sheet), or start with a task.
 
 ## Backups and export
-**Lists & backups → Backup & export**
+**Settings → Backup & Excel**
 - *Download .xlsx*: every list as a sheet, for Excel, Numbers or Google Sheets.
 - *Download backup*: one file with everything, which can be loaded back in.
 
-**Lists & backups → History** shows every change, and undo points you can go back to.
+**Settings → History & undo** shows every change, and undo points you can go back to.
 
 ## Reading files with Claude (optional)
 Paste an Anthropic API key under **Configuration**, save, and restart the App.
 Then **+ Add → Read a screenshot or file** reads quotes, invoices, product pages or CSVs and
 shows what it found for you to check before anything is added. Files go to Anthropic's API only when you press *Read*.
+
+## Money
+Enter the ING money and your own money under **Settings → Money available**, and category budgets under
+**Settings → Categories & budgets**. Quotes and invoices go in **Invoices & quotes**. The Money page only shows.
