@@ -29,3 +29,7 @@ shows what it found for you to check before anything is added. Files go to Anthr
 ## Money
 Enter the ING money and your own money under **Settings → Money available**, and category budgets under
 **Settings → Categories & budgets**. Quotes and invoices go in **Invoices & quotes**. The Money page only shows.
+
+## Light and dark
+
+The tracker follows Home Assistant: if Home Assistant is dark, so is the tracker. The button next to **+ Add** switches by hand (on a phone: **More → Light or dark**). To go back to following Home Assistant, choose **Settings → Appearance → Same as Home Assistant**. Each device keeps its own choice.

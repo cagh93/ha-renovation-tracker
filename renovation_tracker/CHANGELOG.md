@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.2.0
+- Dark mode. By default the tracker follows Home Assistant; the button at the top switches by hand, and Settings → Appearance has all three choices.
+
 ## 1.1.0
 - Invoices & quotes: a contractor can have several quotes, a quote several invoices, and either can stand alone.
 - Each invoice is paid with ING money or own money, and both pots are tracked.
